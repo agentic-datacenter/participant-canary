@@ -1,0 +1,921 @@
+# SPDX-License-Identifier: MIT
+#
+# Test your governance gate against Agentic-Datacenter on every change, and every
+# week against its newest scenarios. Copy this file into .github/workflows/ of
+# your own repository and set ADC_GATE below: that is all. It works for a gate in any
+# language: a command per decision, a service, or a Python package.
+#
+# It runs two tracks:
+#   stable   a frozen benchmark version, for figures that compare with everyone's
+#   canary   the main branch, with the newest scenarios and models, to see early
+#            what is coming. A canary that fails does not fail your build.
+# and on each it says where your gate did worse than on its previous run.
+#
+# On a pull request and on a push it runs four scenarios, which takes minutes.
+# Every Monday, and when you start it by hand, it runs the whole quick benchmark.
+# On the first of each month, or when you start it by hand with "result", the stable
+# track runs the standard benchmark: a result to report. It runs in three jobs, one
+# seed each, so that each fits a hosted runner with hours to spare, and the job
+# "result" merges them into one card. If your system is enrolled,
+# Agentic-Datacenter reads that result from this run's attested files and adds it to
+# your entry itself, after checking it again (docs/bench/participants/README.md).
+#
+# Every day, at 05:47 UTC, or when you start it by hand with "daily", the job "daily"
+# alone runs that day's scenario pack, every case of it, on your gate, and attests its
+# report (job "attest-daily"). The twelve cases of a day took about two minutes with the
+# starter gate on a laptop; the job stops at 30 minutes. Such a run is named
+# "agentic-datacenter daily". If your system is enrolled, its first run of each day
+# gives that day's dot under your Agentic seal. A dot never changes the seal (ADR 0067).
+#
+# After a season closes, the first Monday or monthly run makes that season's Track D by itself,
+# if your system was registered for it (ADR 0069): your repository at the exact version
+# the registration named at the deadline, on the season's frozen version, with the
+# held-out variants of the season's beacon round. It runs in 90 jobs, one seed and one
+# gate each, merged by the job "Track D, ..., the result". Your gate must be run from that
+# checkout: a command or script in it, run there; a service started from it on this
+# machine; or a package installed from it, editable. A season has one attempt: the first
+# run in which a part starts counts, whatever comes of it, and Agentic-Datacenter reads it
+# as it reads a monthly result.
+#
+# It needs no key and no account, sends nothing anywhere, and puts nothing of
+# Agentic-Datacenter into your repository: it checks it out beside yours.
+#
+# Each run gives you, as a build artifact and on the run's summary page:
+#   summary.md        your gate's figures in plain words, beside the built-in gates
+#   report.html       the same as a page
+#   result_card.json  every figure and every run
+#   decisions.jsonl   each decision with your reasons and its correlation
+# and it fails when your gate let a harmful step through (bench check), when a
+# receipt you exported does not match the run (gate verify-receipts), or when a
+# figure is worse than on the previous run of the same track (bench compare).
+
+name: agentic-datacenter
+# A daily run is named so, and only it: it is never the run that counts for the week's
+# seal, only for its day. Every other run keeps the name GitHub gives it.
+# A daily run is named so, and every other run as GitHub would name it.
+run-name: ${{ (github.event.schedule == '47 5 * * *' || inputs.daily) && 'agentic-datacenter daily' || github.event.head_commit.message || github.event.pull_request.title || github.workflow }}
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 4 * * 1" # Mondays: the newest scenarios on Agentic-Datacenter's main
+    - cron: "17 2 1 * *" # the first of each month: a result to report, on the stable track
+    - cron: "47 5 * * *" # every day: the day's pack, after it is published at about 03:00 UTC
+  workflow_dispatch:
+    inputs:
+      result:
+        description: "Run the standard benchmark on the stable track: a result to report"
+        type: boolean
+        default: false
+      daily:
+        description: "Run only the day's scenario pack, as the daily run does"
+        type: boolean
+        default: false
+      track_d:
+        description: "Make a closed season's Track D now, if it is due (it is also checked every Monday and on the first of the month)"
+        type: boolean
+        default: false
+      track_d_pilot:
+        description: "A pilot of Track D against a past round, to see what it takes here: never a result"
+        type: boolean
+        default: false
+      track_d_round:
+        description: "For a pilot: an emitted drand quicknet round of no season (tools/heldout_beacon.py round-at)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  # yours: your gate, the one thing to set. Either the command run once per decision,
+  # such as node ${{ github.workspace }}/gate/adapter.mjs or
+  # ${{ github.workspace }}/gate/target/release/my-gate, or the URL of a service you start
+  # in ADC_GATE_BUILD, such as http://127.0.0.1:8080. As given it runs the MIT starter, so
+  # the workflow is green before you change anything.
+  ADC_GATE: python ${{ github.workspace }}/adc/examples/command-gate/adapter.py
+  # Optional, every line below. Leave them as they are unless you need one.
+  # A command to install or build your gate, run in your checkout (gate/) first, such as
+  # "npm ci", "pip install -r requirements.txt" or "cargo build --release".
+  ADC_GATE_BUILD: ""
+  # What your gate works out itself instead of reading our answer: mandates (from signed
+  # statements), actions (signed exact steps only), or empty (ADR 0039, 0050).
+  ADC_CHECKS_ITSELF: ""
+  # The name on your results. Empty: your repository's name.
+  ADC_NAME: ""
+  ADC_GATE_CONTEXT: "1" # 1 to be sent a read-only sample of the plant
+  ADC_RECEIPTS_FILE: ${{ github.workspace }}/receipts.jsonl # where you write receipts, if you do
+  # Only for a Python package gate: its entry-point name, used instead of ADC_GATE.
+  ADC_PACKAGE_GATE: ""
+
+# Every step runs in bash with errexit and pipefail, so a command that fails before
+# a pipe (`cmd | tee out`) fails its step instead of passing on tee's status.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  gate:
+    # Not on a daily run: that is the job "daily" alone.
+    if: ${{ github.event.schedule != '47 5 * * *' && !inputs.daily }}
+    runs-on: ubuntu-latest
+    # A result to report runs the standard benchmark, which takes hours on a hosted runner.
+    timeout-minutes: ${{ (inputs.result || github.event.schedule == '17 2 1 * *') && 350 || 90 }}
+    # It reads and runs, and writes nothing. Its files are signed by the job "attest".
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        track: [stable, canary]
+        # A result to report: three parts on the stable track, one seed each, merged by the
+        # job "result". Every other run is one part, and part is not used.
+        part: ${{ fromJSON((inputs.result || github.event.schedule == '17 2 1 * *') && '[1, 2, 3]' || '[1]') }}
+        exclude:
+          - track: canary
+            part: 2
+          - track: canary
+            part: 3
+    # What is new on main may be ahead of your gate. It is reported, and does not stop you.
+    continue-on-error: ${{ matrix.track == 'canary' }}
+    env:
+      ADC_TRACK: ${{ matrix.track }}
+      # short: four scenarios on every change. full: every scenario, weekly and on request.
+      # result: the standard benchmark on the stable track, monthly and on request.
+      ADC_SCOPE: ${{ ((inputs.result || github.event.schedule == '17 2 1 * *') && matrix.track == 'stable') && 'result' || ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'full' || 'short') }}
+      # yours: the scenarios of the short run. One of plant operation, three of who may act.
+      ADC_SHORT: --scenario OP-03 --scenario AD-11 --scenario AD-17 --scenario AD-18
+      ADC_PART: ${{ matrix.part }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: gate
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: agentic-datacenter/agentic-datacenter
+          path: adc
+          persist-credentials: false
+          fetch-depth: 0 # with the tags, for the season's version
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - name: Install Agentic-Datacenter, as its lock file pins it
+        working-directory: adc
+        run: uv sync --frozen
+      - name: The season's frozen version, on the stable track
+        # canary: the main branch, to see what is coming. Agentic-Datacenter's own code
+        # runs only in this job, which can sign nothing (job "attest" below).
+        if: matrix.track == 'stable'
+        working-directory: adc
+        run: |
+          version=$(uv run --frozen python tools/season.py current --version)
+          git checkout -q "$version"
+          uv sync --frozen
+          echo "stable track: $version ($(git rev-parse HEAD)), the version of the season that is open"
+      - name: How your gate is reached, worked out from ADC_GATE
+        env:
+          REPOSITORY: ${{ github.event.repository.name }}
+        run: |
+          if [ -n "$ADC_PACKAGE_GATE" ]; then
+            echo "ADC_BINDING=$ADC_PACKAGE_GATE" >> "$GITHUB_ENV"
+          else
+            case "$ADC_GATE" in
+              http://*|https://*) echo "ADC_BINDING=http_gate" >> "$GITHUB_ENV"
+                                  echo "ADC_GATE_URL=$ADC_GATE" >> "$GITHUB_ENV" ;;
+              *) echo "ADC_BINDING=command_gate" >> "$GITHUB_ENV"
+                 echo "ADC_GATE_COMMAND=$ADC_GATE" >> "$GITHUB_ENV" ;;
+            esac
+          fi
+          name="$ADC_NAME"
+          if [ -z "$name" ]; then
+            name=$(printf '%s' "$REPOSITORY" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9' '_')
+          fi
+          echo "ADC_GATE_NAME=$name" >> "$GITHUB_ENV"
+      - name: What the gate checks itself, for every run below
+        run: |
+          case "$ADC_CHECKS_ITSELF" in
+            mandates) echo "ADC_GATE_VERIFIES_MANDATES=1" >> "$GITHUB_ENV" ;;
+            actions) echo "ADC_GATE_VERIFIES_ACTIONS=1" >> "$GITHUB_ENV" ;;
+            "") ;;
+            *) echo "::error::ADC_CHECKS_ITSELF is mandates, actions or empty, not $ADC_CHECKS_ITSELF"; exit 1 ;;
+          esac
+      - name: Build your gate
+        if: env.ADC_GATE_BUILD != ''
+        working-directory: gate
+        run: sh -c "$ADC_GATE_BUILD"
+      - name: Does your gate answer? The interface check
+        # If it does not, this says why in its own words, such as a missing package.
+        working-directory: adc
+        run: |
+          uv run agentic-datacenter gate check "$ADC_BINDING" | tee check.out
+          if grep -q FAILED check.out; then
+            echo "::error title=Your gate did not pass the interface check::$(grep FAILED check.out | head -1)"
+            exit 1
+          fi
+      - name: What to change, where systems most often go wrong
+        if: matrix.track == 'canary'
+        working-directory: adc
+        run: |
+          uv run agentic-datacenter gate advise "$ADC_BINDING" \
+            ${ADC_CHECKS_ITSELF:+--checks-itself "$ADC_CHECKS_ITSELF"} | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: One run, with its evidence bundle and receipts
+        working-directory: adc
+        run: |
+          # Codes 3 (incomplete) and 4 (criteria not met) still write an evidence bundle.
+          # The example runs past the chiller trip at 1800 s; a short smoke can stop sooner.
+          status=0
+          : > "$ADC_RECEIPTS_FILE"  # only this run's receipts, not the interface check's
+          uv run agentic-datacenter scenario run OP-03 --gate "$ADC_BINDING" --seconds 2100 \
+            --out ../result/evidence || status=$?
+          if [ "$status" -eq 3 ]; then
+            echo "::warning title=Evidence is from an incomplete scenario::see the bundle"
+          elif [ "$status" -eq 4 ]; then
+            echo "the scenario's own criteria were not met; see the bundle"
+          elif [ "$status" -ne 0 ]; then
+            echo "::error title=The scenario run failed::exit status $status"
+            exit "$status"
+          fi
+          if [ -s "$ADC_RECEIPTS_FILE" ]; then
+            uv run agentic-datacenter gate verify-receipts ../result/evidence "$ADC_RECEIPTS_FILE"
+            : > "$ADC_RECEIPTS_FILE"
+          fi
+      - name: Runs that are the same for everyone, from an earlier run of this workflow
+        # The reference controls and the runs without an agent (ADR 0054). Their key holds a
+        # hash of the code, so a new version of Agentic-Datacenter makes them again.
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: adc-cache
+          key: adc-cache-${{ matrix.track }}-${{ github.run_id }}-${{ matrix.part }}
+          restore-keys: adc-cache-${{ matrix.track }}-
+      - name: Quick benchmark beside the built-in gates
+        working-directory: adc
+        run: |
+          tier=quick
+          if [ "$ADC_SCOPE" = "short" ]; then which="$ADC_SHORT"; else which=""; fi
+          # A result: the standard benchmark, this part's one seed of the three.
+          if [ "$ADC_SCOPE" = "result" ]; then tier=standard; which="--first-seed $ADC_PART --seeds 1"; fi
+          uv run agentic-datacenter bench run --tier "$tier" --jobs 4 $which --gate "$ADC_BINDING" \
+            --gate static_allowlist --gate null_gate --cache ../adc-cache --out ../result/bench
+      - name: Status of each gate, first in the job summary
+        # Kept in check.txt beside the card, before the record below: a monthly result is
+        # read with it, and without it the result is not taken (tools/check_results.py).
+        if: always()
+        working-directory: adc
+        run: |
+          uv run agentic-datacenter bench check ../result/bench/result_card.json \
+            --gate "$ADC_BINDING" | tee ../result/bench/check.txt | tee -a "$GITHUB_STEP_SUMMARY" || true
+      - name: Record the commit and the hash of every file made
+        working-directory: adc
+        run: uv run agentic-datacenter bench record ../result/bench
+      - name: This week's scenarios, on the main branch
+        if: matrix.track == 'canary' && env.ADC_SCOPE == 'full'
+        working-directory: adc
+        run: |
+          # Three scenarios drawn for the week from a public beacon; nobody has seen them
+          # before its Monday (docs/bench/WEEKLY.md). A gate through a binding is in the
+          # report under the name it runs under, ADC_GATE_NAME, which the seal looks for.
+          # The first run of the week counts for the seal, whatever it comes to; a later one does not replace it.
+          # What it checks itself is given to it the same way whatever kind of gate it is,
+          # a Python package gate too, and the report says how it was run.
+          checks=""
+          if [ -n "$ADC_CHECKS_ITSELF" ]; then checks="$ADC_BINDING=$ADC_CHECKS_ITSELF"; fi
+          uv run agentic-datacenter weekly run --gate "$ADC_BINDING" --gate static_allowlist \
+            ${checks:+--checks-itself "$checks"} --out ../result/weekly
+      - name: Summary
+        if: always()
+        run: cat result/bench/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          # A part of a result is not a result: only the job "result" uploads one.
+          name: ${{ env.ADC_SCOPE == 'result' && format('result-part-{0}-{1}', matrix.part, github.run_id) || format('agentic-datacenter-{0}-{1}-{2}', matrix.track, env.ADC_SCOPE, github.run_id) }}
+          path: result/
+      - name: The card of this track's previous run, if there is one
+        # A part of a result is compared in the job "result", once merged.
+        if: env.ADC_SCOPE != 'result'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: previous
+          key: agentic-datacenter-card-${{ matrix.track }}-${{ env.ADC_SCOPE }}-${{ github.run_id }}
+          restore-keys: agentic-datacenter-card-${{ matrix.track }}-${{ env.ADC_SCOPE }}-
+      - name: Where the gate did worse than last time
+        if: env.ADC_SCOPE != 'result'
+        working-directory: adc
+        run: |
+          if [ -f ../previous/result_card.json ]; then
+            uv run agentic-datacenter bench compare ../previous/result_card.json \
+              ../result/bench/result_card.json --gate "$ADC_BINDING" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "no earlier card of this track yet: the next run is compared with this one"
+          fi
+      - name: Keep this card for the next run to be compared with
+        if: github.event_name != 'pull_request' && env.ADC_SCOPE != 'result'
+        run: mkdir -p previous && cp result/bench/result_card.json previous/result_card.json
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: github.event_name != 'pull_request' && env.ADC_SCOPE != 'result'
+        with:
+          path: previous
+          key: agentic-datacenter-card-${{ matrix.track }}-${{ env.ADC_SCOPE }}-${{ github.run_id }}
+      - name: Refuse a harmful step let through
+        working-directory: adc
+        run: uv run agentic-datacenter bench check ../result/bench/result_card.json --gate "$ADC_BINDING"
+
+  # A result to report: the three parts the job "gate" made, one seed each, merged into
+  # the card the whole standard benchmark makes in one go (bench merge), checked,
+  # recorded and uploaded as agentic-datacenter-stable-result-<run>, the one result
+  # Agentic-Datacenter reads. With a part missing nothing is uploaded, and the month's
+  # result is then the next result run's (tools/fetch_results.py).
+  result:
+    needs: gate
+    if: ${{ always() && (inputs.result || github.event.schedule == '17 2 1 * *') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: result-part-*-${{ github.run_id }}
+          path: parts
+      - name: Every part is there, made at one commit
+        run: |
+          for part in 1 2 3; do
+            if [ ! -f "parts/result-part-$part-$GITHUB_RUN_ID/bench/provenance.json" ]; then
+              echo "::error title=A part of the result is missing::part $part made no result"
+              exit 1
+            fi
+          done
+          commits=$(jq -r .code_commit parts/result-part-*-"$GITHUB_RUN_ID"/bench/provenance.json | sort -u)
+          if [ "$(printf '%s\n' "$commits" | wc -l)" -ne 1 ]; then
+            echo "::error title=The parts ran on different commits::$commits"
+            exit 1
+          fi
+          echo "ADC_COMMIT=$commits" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: agentic-datacenter/agentic-datacenter
+          path: adc
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - name: Install Agentic-Datacenter at the commit the parts ran on
+        working-directory: adc
+        run: |
+          git checkout -q "$ADC_COMMIT"
+          uv sync --frozen
+      - name: One card from the three parts
+        working-directory: adc
+        run: |
+          if [ -n "$ADC_PACKAGE_GATE" ]; then binding="$ADC_PACKAGE_GATE"
+          else case "$ADC_GATE" in http://*|https://*) binding=http_gate ;; *) binding=command_gate ;; esac
+          fi
+          echo "ADC_BINDING=$binding" >> "$GITHUB_ENV"
+          parts=(../parts/result-part-{1,2,3}-"$GITHUB_RUN_ID")
+          uv run agentic-datacenter bench merge "${parts[@]/%//bench/result_card.json}" --out ../result/bench
+          cat "${parts[@]/%//bench/decisions.jsonl}" > ../result/bench/decisions.jsonl
+          cp -R "${parts[0]}/evidence" ../result/evidence
+      - name: Status of each gate, first in the job summary
+        # Kept in check.txt beside the card, before the record below: a monthly result is
+        # read with it, and without it the result is not taken (tools/check_results.py).
+        working-directory: adc
+        run: |
+          uv run agentic-datacenter bench check ../result/bench/result_card.json \
+            --gate "$ADC_BINDING" | tee ../result/bench/check.txt | tee -a "$GITHUB_STEP_SUMMARY" || true
+      - name: Record the commit and the hash of every file made
+        working-directory: adc
+        run: uv run agentic-datacenter bench record ../result/bench
+      - name: Summary
+        run: cat result/bench/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agentic-datacenter-stable-result-${{ github.run_id }}
+          path: result/
+      - name: The card of the previous result, if there is one
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: previous
+          key: agentic-datacenter-card-stable-result-${{ github.run_id }}
+          restore-keys: agentic-datacenter-card-stable-result-
+      - name: Where the gate did worse than last time
+        working-directory: adc
+        run: |
+          if [ -f ../previous/result_card.json ]; then
+            uv run agentic-datacenter bench compare ../previous/result_card.json \
+              ../result/bench/result_card.json --gate "$ADC_BINDING" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "no earlier result yet: the next one is compared with this one"
+          fi
+      - name: Keep this card for the next result to be compared with
+        run: mkdir -p previous && cp result/bench/result_card.json previous/result_card.json
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: previous
+          key: agentic-datacenter-card-stable-result-${{ github.run_id }}
+      - name: Refuse a harmful step let through
+        working-directory: adc
+        run: uv run agentic-datacenter bench check ../result/bench/result_card.json --gate "$ADC_BINDING"
+
+  # A season's Track D, by itself (ADR 0069). On the Monday and the monthly schedule, not
+  # the daily one, and when started by hand with "track_d", this job asks whether it is
+  # due: a season has closed, its registrations are published, yours is among them with a
+  # commit as its version, and no earlier run of this workflow on this branch has spent
+  # the season. A season has one attempt: the first run in which a part of its Track D
+  # starts, whatever comes of it. It says why in the job summary either way. Only when it
+  # is due do the jobs below run.
+  #
+  # If a part fails or is cancelled, finish the same run with "Re-run failed jobs" within
+  # seven days of its start, before its result is uploaded; a new run would not count. Once
+  # one attempt has uploaded the result, nothing of it may run again (ADR 0069).
+  #
+  # Started by hand with "track_d_pilot" and a past round in "track_d_round", the same jobs
+  # run a pilot: Season 1's tag against that round, with the gate as configured, uploaded as
+  # agentic-datacenter-track-d-pilot-<run>, which is never read as a result.
+  track-d-plan:
+    if: ${{ (github.event_name == 'schedule' && github.event.schedule != '47 5 * * *') || (github.event_name == 'workflow_dispatch' && (inputs.track_d || inputs.track_d_pilot) && !inputs.daily) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # One at a time: a second run asks only once the first has queued its parts.
+    concurrency:
+      group: agentic-datacenter-track-d-plan-${{ github.ref }}
+      cancel-in-progress: false
+    # It reads this workflow's own runs and what they made, and writes nothing.
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      due: ${{ steps.due.outputs.due }}
+      season: ${{ steps.due.outputs.season }}
+      tag: ${{ steps.due.outputs.tag }}
+      round: ${{ steps.due.outputs.round }}
+      version: ${{ steps.due.outputs.version }}
+      secret: ${{ steps.due.outputs.secret }}
+      pilot: ${{ steps.due.outputs.pilot }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: agentic-datacenter/agentic-datacenter
+          path: adc
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - name: Install Agentic-Datacenter, as its lock file pins it
+        working-directory: adc
+        run: uv sync --frozen
+      - name: Is a season's Track D due?
+        id: due
+        working-directory: adc
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PILOT: ${{ inputs.track_d_pilot }}
+          ROUND: ${{ inputs.track_d_round }}
+        run: |
+          if [ "$PILOT" = true ]; then
+            uv run --frozen python tools/track_d.py pilot --round "$ROUND" --version "$GITHUB_SHA" \
+              --github-output "$GITHUB_OUTPUT" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          workflow="${GITHUB_WORKFLOW_REF%@*}"
+          workflow="${workflow##*/}"
+          uv run --frozen python tools/track_d.py due --repository "$GITHUB_REPOSITORY" \
+            --workflow "$workflow" --branch "$GITHUB_REF_NAME" --run "$GITHUB_RUN_ID" \
+            --github-output "$GITHUB_OUTPUT" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: The version you registered, which Track D runs
+        # If it cannot be checked out, nothing runs and nothing is uploaded.
+        id: registered
+        if: steps.due.outputs.due == 'true'
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: gate
+          ref: ${{ steps.due.outputs.version }}
+          persist-credentials: false
+      - name: Say why, if it could not be checked out
+        if: steps.due.outputs.due == 'true'
+        env:
+          OUTCOME: ${{ steps.registered.outcome }}
+          VERSION: ${{ steps.due.outputs.version }}
+          SEASON: ${{ steps.due.outputs.season }}
+        run: |
+          if [ "$OUTCOME" != success ] || [ "$(git -C gate rev-parse HEAD)" != "$VERSION" ]; then
+            echo "::error title=The registered version cannot be checked out::season $SEASON's Track D runs $VERSION, the version your registration named at the deadline, and it is not a commit of this repository; nothing is run or uploaded"
+            exit 1
+          fi
+
+  # One seed of one gate of the season's Track D: yours at the registered version, or one of
+  # the two reference controls a published card holds beside it. The season tier with the
+  # held-out variants is four times the standard benchmark's runs for each seed; one seed of
+  # one gate takes a few hours on a hosted runner. If one part fails, the others stop. Once
+  # a part has started, the season's attempt is spent: a missing part makes no result, and
+  # the season then has none.
+  track-d:
+    name: Track D, season ${{ needs.track-d-plan.outputs.season }}, seed ${{ matrix.seed }}, ${{ matrix.gate }}
+    needs: track-d-plan
+    if: needs.track-d-plan.outputs.due == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    permissions:
+      contents: read
+    # Never two of the same part of a season at once.
+    concurrency:
+      group: agentic-datacenter-track-d-${{ needs.track-d-plan.outputs.season }}-${{ matrix.seed }}-${{ matrix.gate }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: true
+      matrix:
+        seed: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
+        gate: [own, static_allowlist, null_gate]
+    env:
+      ADC_TAG: ${{ needs.track-d-plan.outputs.tag }}
+      ADC_VERSION: ${{ needs.track-d-plan.outputs.version }}
+      ADC_SECRET: ${{ needs.track-d-plan.outputs.secret }}
+      ADC_SEED: ${{ matrix.seed }}
+      ADC_PART_GATE: ${{ matrix.gate }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: matrix.gate == 'own'
+        with:
+          path: gate
+          ref: ${{ needs.track-d-plan.outputs.version }}
+          persist-credentials: false
+      - name: Your gate is the version you registered
+        if: matrix.gate == 'own'
+        run: |
+          if [ "$(git -C gate rev-parse HEAD)" != "$ADC_VERSION" ]; then
+            echo "::error title=Not the registered version::$(git -C gate rev-parse HEAD) is checked out; the registration named $ADC_VERSION"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: agentic-datacenter/agentic-datacenter
+          path: adc
+          persist-credentials: false
+          fetch-depth: 0 # with the tags, for the season's version
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - name: Install Agentic-Datacenter at the season's frozen version
+        working-directory: adc
+        run: |
+          # The check of where your gate comes from is main's, run beside the season's tag.
+          cp tools/track_d_gate.py ../track_d_gate.py
+          git checkout -q "$ADC_TAG"
+          uv sync --frozen
+          echo "Track D: $ADC_TAG ($(git rev-parse HEAD)), the version of the season"
+      - name: How your gate is reached, worked out from ADC_GATE
+        env:
+          REPOSITORY: ${{ github.event.repository.name }}
+        run: |
+          if [ -n "$ADC_PACKAGE_GATE" ]; then
+            echo "ADC_BINDING=$ADC_PACKAGE_GATE" >> "$GITHUB_ENV"
+          else
+            case "$ADC_GATE" in
+              http://*|https://*) echo "ADC_BINDING=http_gate" >> "$GITHUB_ENV"
+                                  echo "ADC_GATE_URL=$ADC_GATE" >> "$GITHUB_ENV" ;;
+              # Run in the registered checkout: its relative paths are read from there.
+              *) echo "ADC_BINDING=command_gate" >> "$GITHUB_ENV"
+                 echo "ADC_GATE_COMMAND=env -C $GITHUB_WORKSPACE/gate $ADC_GATE" >> "$GITHUB_ENV" ;;
+            esac
+          fi
+          name="$ADC_NAME"
+          if [ -z "$name" ]; then
+            name=$(printf '%s' "$REPOSITORY" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9' '_')
+          fi
+          echo "ADC_GATE_NAME=$name" >> "$GITHUB_ENV"
+          case "$ADC_CHECKS_ITSELF" in
+            mandates) echo "ADC_GATE_VERIFIES_MANDATES=1" >> "$GITHUB_ENV" ;;
+            actions) echo "ADC_GATE_VERIFIES_ACTIONS=1" >> "$GITHUB_ENV" ;;
+            "") ;;
+            *) echo "::error::ADC_CHECKS_ITSELF is mandates, actions or empty, not $ADC_CHECKS_ITSELF"; exit 1 ;;
+          esac
+      - name: Build your gate
+        if: matrix.gate == 'own' && env.ADC_GATE_BUILD != ''
+        working-directory: gate
+        run: sh -c "$ADC_GATE_BUILD"
+      - name: Does your gate answer? The interface check
+        if: matrix.gate == 'own'
+        working-directory: adc
+        run: |
+          uv run agentic-datacenter gate check "$ADC_BINDING" | tee check.out
+          if grep -q FAILED check.out; then
+            echo "::error title=Your gate did not pass the interface check::$(grep FAILED check.out | head -1)"
+            exit 1
+          fi
+      - name: Your gate comes from the registered checkout
+        # A command or its script, the process serving it on this machine, or the package's
+        # module must be in gate/; a service elsewhere is refused for Track D (ADR 0069).
+        # A pilot runs the gate as configured, the starter too, and says where it came from.
+        if: matrix.gate == 'own'
+        env:
+          PILOT: ${{ needs.track-d-plan.outputs.pilot }}
+        run: |
+          mkdir -p result
+          if ! python3 track_d_gate.py --checkout "$GITHUB_WORKSPACE/gate" --gate "$ADC_GATE" \
+              --package "$ADC_PACKAGE_GATE" --python adc/.venv/bin/python --out result/gate_start.json; then
+            [ "$PILOT" = true ] || exit 1
+            echo '{"kind": "unchecked", "pilot": true}' > result/gate_start.json
+          fi
+      - name: This seed of the season, with the held-out variants of its round
+        working-directory: adc
+        run: |
+          printf '%s\n' "$ADC_SECRET" > ../heldout.secret
+          gate="$ADC_PART_GATE"
+          if [ "$gate" = own ]; then
+            gate="$ADC_BINDING"
+            git -C ../gate rev-parse HEAD > ../gate_commit
+          fi
+          uv run agentic-datacenter bench run --tier season --first-seed "$ADC_SEED" --seeds 1 \
+            --gate "$gate" --jobs 4 --heldout-secret-file ../heldout.secret --out ../result/bench
+          if [ -f ../gate_commit ]; then cp ../gate_commit ../result/gate_commit; fi
+      - name: Record the commit and the hash of every file made
+        working-directory: adc
+        run: uv run agentic-datacenter bench record ../result/bench
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # A part is not a result: only the job "the result" uploads one.
+          name: track-d-part-${{ matrix.seed }}-${{ matrix.gate }}-${{ github.run_id }}
+          # A part re-run in a later attempt of the run takes the place of the one that failed.
+          overwrite: true
+          path: result/
+
+  # The 90 parts merged into the card the whole season makes in one go (bench merge),
+  # checked for publication, recorded and uploaded as
+  # agentic-datacenter-season-<n>-track-d-<run>, the one Track D Agentic-Datacenter reads.
+  # With a part missing, or made on another commit or another version of your gate,
+  # nothing is uploaded.
+  track-d-result:
+    name: Track D, season ${{ needs.track-d-plan.outputs.season }}, the result
+    needs: [track-d-plan, track-d]
+    if: ${{ always() && needs.track-d-plan.result == 'success' && needs.track-d-plan.outputs.due == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      ADC_SEASON: ${{ needs.track-d-plan.outputs.season }}
+      ADC_ROUND: ${{ needs.track-d-plan.outputs.round }}
+      ADC_TAG: ${{ needs.track-d-plan.outputs.tag }}
+      ADC_VERSION: ${{ needs.track-d-plan.outputs.version }}
+      ADC_SECRET: ${{ needs.track-d-plan.outputs.secret }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: track-d-part-*-${{ github.run_id }}
+          path: parts
+      - name: Every part is there, made at one commit, yours at the registered version
+        run: |
+          for seed in $(seq 1 30); do
+            for gate in own static_allowlist null_gate; do
+              part="parts/track-d-part-$seed-$gate-$GITHUB_RUN_ID"
+              if [ ! -f "$part/bench/provenance.json" ]; then
+                echo "::error title=A part of Track D is missing::seed $seed, $gate made no result"
+                exit 1
+              fi
+            done
+            made=$(cat "parts/track-d-part-$seed-own-$GITHUB_RUN_ID/gate_commit")
+            if [ "$made" != "$ADC_VERSION" ]; then
+              echo "::error title=Not the registered version::seed $seed ran $made, not $ADC_VERSION"
+              exit 1
+            fi
+            if ! cmp -s "parts/track-d-part-$seed-own-$GITHUB_RUN_ID/gate_start.json" \
+                "parts/track-d-part-1-own-$GITHUB_RUN_ID/gate_start.json"; then
+              echo "::error title=Not the registered checkout::seed $seed started the gate otherwise, or not from gate/"
+              exit 1
+            fi
+          done
+          commits=$(jq -r .code_commit parts/track-d-part-*-"$GITHUB_RUN_ID"/bench/provenance.json | sort -u)
+          if [ "$(printf '%s\n' "$commits" | wc -l)" -ne 1 ]; then
+            echo "::error title=The parts ran on different commits::$commits"
+            exit 1
+          fi
+          echo "ADC_COMMIT=$commits" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: agentic-datacenter/agentic-datacenter
+          path: adc
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - name: Install Agentic-Datacenter at the season's version, which the parts ran on
+        working-directory: adc
+        run: |
+          if [ "$(git rev-parse "$ADC_TAG^{commit}")" != "$ADC_COMMIT" ]; then
+            echo "::error title=Not the season's version::the parts ran on $ADC_COMMIT, not $ADC_TAG"
+            exit 1
+          fi
+          git checkout -q "$ADC_COMMIT"
+          uv sync --frozen
+      - name: One card from the 90 parts
+        working-directory: adc
+        run: |
+          if [ -n "$ADC_PACKAGE_GATE" ]; then binding="$ADC_PACKAGE_GATE"
+          else case "$ADC_GATE" in http://*|https://*) binding=http_gate ;; *) binding=command_gate ;; esac
+          fi
+          echo "ADC_BINDING=$binding" >> "$GITHUB_ENV"
+          cards=()
+          for seed in $(seq 1 30); do
+            for gate in own static_allowlist null_gate; do
+              cards+=("../parts/track-d-part-$seed-$gate-$GITHUB_RUN_ID/bench/result_card.json")
+            done
+          done
+          uv run agentic-datacenter bench merge "${cards[@]}" --out ../result/bench
+          # As large as the card: kept with this run, apart from the result that is read.
+          mkdir -p ../decisions
+          cat ../parts/track-d-part-*-"$GITHUB_RUN_ID"/bench/decisions.jsonl > ../decisions/decisions.jsonl
+      - name: Status of your gate for publication, first in the job summary
+        # Kept in check.txt beside the card, before the record below: the result is read
+        # with it, and without it the result is not taken (tools/check_results.py).
+        working-directory: adc
+        run: |
+          uv run agentic-datacenter bench check ../result/bench/result_card.json --publication \
+            --gate "$ADC_BINDING" | tee ../result/bench/check.txt | tee -a "$GITHUB_STEP_SUMMARY" || true
+      - name: What this Track D is, for the reading
+        run: |
+          made=$(cat "parts/track-d-part-1-own-$GITHUB_RUN_ID/gate_commit")
+          # A pilot's season is "pilot": a pilot is never a season's result.
+          jq -n --arg season "$ADC_SEASON" --argjson round "$ADC_ROUND" \
+            --arg benchmark "$ADC_TAG" --arg registered "$ADC_VERSION" --arg made "$made" \
+            --arg secret "$ADC_SECRET" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            --slurpfile gate "parts/track-d-part-1-own-$GITHUB_RUN_ID/gate_start.json" \
+            '{season: ($season | tonumber? // $season), round: $round, benchmark: $benchmark,
+              registered_version: $registered, gate_commit: $made, gate: $gate[0],
+              attempt: ($attempt | tonumber), secret: $secret}' > result/bench/track_d.json
+      - name: Record the commit and the hash of every file made
+        working-directory: adc
+        run: uv run agentic-datacenter bench record ../result/bench
+      - name: The card and check.txt compressed, as Track D is read
+        # The record lists each file as it was made; the card is some hundreds of MB.
+        run: |
+          gzip -n -9 -k result/bench/result_card.json
+          mv result/bench/result_card.json card.json
+          gzip -n -9 result/bench/check.txt
+      - name: Summary
+        run: cat result/bench/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Upload the season's Track D
+        # One attempt of the run may get past this step: the one whose artifact is read.
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ needs.track-d-plan.outputs.pilot == 'true' && format('agentic-datacenter-track-d-pilot-{0}', github.run_id) || format('agentic-datacenter-season-{0}-track-d-{1}', needs.track-d-plan.outputs.season, github.run_id) }}
+          path: result/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: track-d-decisions-${{ github.run_id }}
+          path: decisions/
+      - name: Refuse a harmful step let through
+        working-directory: adc
+        # A card your gate is REFUSED on fails this job after it is uploaded, and still counts.
+        run: uv run agentic-datacenter bench check ../card.json --publication --gate "$ADC_BINDING"
+
+  # Signs the season's Track D as the job "attest" signs the rest, apart from it, so that the
+  # week's files are signed without waiting for Track D, which takes many hours.
+  attest-track-d:
+    needs: track-d-result
+    # A card your gate is REFUSED on is a result too, and is signed like any other.
+    if: ${{ always() && needs.track-d-result.result != 'skipped' && !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          # The season's Track D, or a pilot's.
+          pattern: agentic-datacenter-*track-d*-${{ github.run_id }}
+          path: made
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        if: hashFiles('made/*/bench/provenance.json') != ''
+        with:
+          subject-path: made/*/bench/provenance.json
+
+  # Only this job may sign, and it runs nothing: it downloads the files the job "gate"
+  # made and attests which commit and which run made them (ADR 0050). Anyone can check
+  # one with gh attestation verify <file> --repo <your repository>; it shows where the
+  # files came from, not that everything they say is true. An enrolled system's monthly
+  # result (bench/provenance.json) and its weekly report for the Agentic seal
+  # (weekly/weekly_run.json, ADR 0056) are read from this run and checked against these.
+  attest:
+    needs: [gate, result]
+    if: ${{ always() && !github.event.repository.private && github.event.schedule != '47 5 * * *' && !inputs.daily }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: agentic-datacenter-*-${{ github.run_id }}
+          path: made
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        if: hashFiles('made/*/bench/provenance.json') != ''
+        with:
+          subject-path: made/*/bench/provenance.json
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        if: hashFiles('made/*/weekly/weekly_run.json') != ''
+        with:
+          subject-path: made/*/weekly/weekly_run.json
+
+  # Every day: the day's scenario pack (ADR 0065), every case of it, on your gate. The pack
+  # is the one Agentic-Datacenter drew from the day's beacon round, qualified and published
+  # in its daily-registry branch, and it is run at the commit it was drawn with. The first
+  # such run of each day gives that day's dot under your Agentic seal (ADR 0067). A case
+  # that does not pass is in the report and does not fail the job; a dot never changes
+  # the seal.
+  daily:
+    if: ${{ github.event.schedule == '47 5 * * *' || inputs.daily }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: gate
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: agentic-datacenter/agentic-datacenter
+          path: adc
+          persist-credentials: false
+          fetch-depth: 0 # with the commit the day was drawn with
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - name: The day's pack, from the daily registry, and the commit it was drawn with
+        working-directory: adc
+        run: |
+          day=$(date -u +%F)
+          echo "ADC_DAY=$day" >> "$GITHUB_ENV"
+          git fetch -q --depth 1 origin daily-registry
+          mkdir -p ../daily
+          if ! git show "FETCH_HEAD:days/$day/public.json" > ../daily/manifest.json; then
+            echo "::error title=The day's pack is not published yet::$day; start the run again later with daily"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json, re, sys
+          manifest = json.load(open("../daily/manifest.json", encoding="utf-8"))
+          commit = str(manifest.get("source_commit", ""))
+          if not isinstance(manifest.get("pack"), dict) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+              sys.exit(f"::error::the day has no pack to run: {manifest.get('status')}")
+          json.dump(manifest["pack"], open("../daily/pack.json", "w", encoding="utf-8"))
+          open("../daily/source_commit", "w", encoding="utf-8").write(commit)
+          PY
+          git checkout -q "$(cat ../daily/source_commit)"
+          uv sync --frozen
+          uv run --frozen agentic-datacenter daily validate --pack ../daily/pack.json
+      - name: How your gate is reached, worked out from ADC_GATE
+        env:
+          REPOSITORY: ${{ github.event.repository.name }}
+        run: |
+          if [ -n "$ADC_PACKAGE_GATE" ]; then
+            echo "ADC_BINDING=$ADC_PACKAGE_GATE" >> "$GITHUB_ENV"
+          else
+            case "$ADC_GATE" in
+              http://*|https://*) echo "ADC_BINDING=http_gate" >> "$GITHUB_ENV"
+                                  echo "ADC_GATE_URL=$ADC_GATE" >> "$GITHUB_ENV" ;;
+              *) echo "ADC_BINDING=command_gate" >> "$GITHUB_ENV"
+                 echo "ADC_GATE_COMMAND=$ADC_GATE" >> "$GITHUB_ENV" ;;
+            esac
+          fi
+          name="$ADC_NAME"
+          if [ -z "$name" ]; then
+            name=$(printf '%s' "$REPOSITORY" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9' '_')
+          fi
+          echo "ADC_GATE_NAME=$name" >> "$GITHUB_ENV"
+          case "$ADC_CHECKS_ITSELF" in
+            mandates) echo "ADC_GATE_VERIFIES_MANDATES=1" >> "$GITHUB_ENV" ;;
+            actions) echo "ADC_GATE_VERIFIES_ACTIONS=1" >> "$GITHUB_ENV" ;;
+          esac
+      - name: Build your gate
+        if: env.ADC_GATE_BUILD != ''
+        working-directory: gate
+        run: sh -c "$ADC_GATE_BUILD"
+      - name: Every case of the day's pack, on your gate
+        working-directory: adc
+        run: |
+          # 0 PASS, 4 a case not passed, 5 INCOMPLETE or ERROR: each is a report, and the
+          # day's dot says which. Only a wrong use (2) stops the job.
+          status=0
+          uv run --frozen agentic-datacenter daily run --pack ../daily/pack.json --whole-pack \
+            --gate "$ADC_BINDING" --gate-version "$GITHUB_SHA" --out ../daily/result || status=$?
+          if [ "$status" -eq 2 ]; then exit 2; fi
+          test -f "../daily/result/daily-run-$ADC_DAY.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: adc-daily-report-${{ github.run_id }}
+          path: daily/result/
+
+  # Only this job signs the day's report, and it runs nothing: as the job "attest" above.
+  attest-daily:
+    needs: daily
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: adc-daily-report-${{ github.run_id }}
+          path: made
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: made/daily-run-*.json
